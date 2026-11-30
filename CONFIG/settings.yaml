@@ -1,0 +1,73 @@
+# AI Video Studio - Configuration
+# Edit these values to customize the pipeline. Never hardcode secrets.
+
+paths:
+  input_dir: "X_RAW"
+  processing_dir: "PROCESSING"
+  output_dir: "Y_FINAL"
+  logs_dir: "LOGS"
+  config_dir: "CONFIG"
+  assets_dir: "ASSETS"
+  db_path: "CONFIG/jobs.db"
+
+ffmpeg:
+  ffmpeg_exe: "ffmpeg"
+  ffprobe_exe: "ffprobe"
+
+audio:
+  enhance: false
+  noise_reduction: false
+  normalize_loudness: false
+  extraction:
+    sample_rate: 16000
+    channels: 1
+    format: "wav"
+    codec: "pcm_s16le"
+
+transcription:
+  model: "base"
+  language: "en"
+  device: "cpu"
+  compute_type: "int8"
+  vad_filter: true
+
+silence:
+  noise_threshold: -30
+  min_silence_duration: 1.0
+  long_pause_threshold: 2.0
+
+edit_suggestions:
+  min_pause_duration: 1.5
+  max_suggestions_per_minute: 10
+
+rendering:
+  video_codec: "libx264"
+  audio_codec: "aac"
+  crf: 23
+  preset: "medium"
+  reencode_cuts: true
+
+edl:
+  min_segment_duration: 1.0
+  silence_suggestion_only: true
+
+qc:
+  check_duration: true
+  check_audio_presence: true
+  check_black_frames: true
+  check_aspect_ratio: true
+  check_encoding: true
+
+platforms:
+  youtube:
+    width: 1920
+    height: 1080
+    fps: 30
+  instagram:
+    width: 1080
+    height: 1920
+    fps: 30
+  shorts:
+    width: 1080
+    height: 1920
+    fps: 30
