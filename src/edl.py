@@ -58,6 +58,7 @@ class EDLRecommendation:
     risk: str
     uncertainty: str
     review_status: str = "pending"
+    protected: bool = False
 
 
 @dataclass
@@ -292,6 +293,7 @@ def convert_recommendation(rec: Any) -> EDLRecommendation:
         risk=rec_dict["risk"],
         uncertainty=rec_dict["uncertainty"],
         review_status=rec_dict.get("review_status", "pending"),
+        protected=bool(rec_dict.get("protected", False)),
     )
 
 
@@ -502,6 +504,49 @@ def load_edl(job_dir: Path | str) -> EDLDocument:
         raise
 
 
+def _supersede_protected_removals(merged, protected_intervals):
+    """Neutralize removal eligibility of stale reviewed recs superseded by protection.
+
+    A previously accepted/modified potentially_removable/long_silence
+    recommendation that overlaps a protection-downgraded recommendation is
+    reclassified to review_worthy and flagged protected, while preserving its
+    review_status as a record of the human decision. It will no longer be
+    emitted as a removal segment by the edit-plan compiler.
+    """
+    final = []
+    for rec in merged:
+        if (
+            rec.review_status in REMOVAL_ELIGIBLE_REVIEW_STATUSES
+            and rec.classification in REMOVAL_ELIGIBLE_CLASSIFICATIONS
+            and not rec.protected
+        ):
+            superseded = any(
+                not (rec.end <= ps or rec.start >= pe)
+                for ps, pe in protected_intervals
+            )
+            if superseded:
+                rec = EDLRecommendation(
+                    id=rec.id,
+                    type=rec.type,
+                    classification="review_worthy",
+                    start=rec.start,
+                    end=rec.end,
+                    duration=round(rec.end - rec.start, 6),
+                    confidence=rec.confidence,
+                    reason=(rec.reason.rstrip() + " [Superseded by pause protection]"),
+                    transcript_context_before=rec.transcript_context_before,
+                    transcript_context_after=rec.transcript_context_after,
+                    risk=(
+                        "High - pause protection now applies; not removal-eligible"
+                    ),
+                    uncertainty=rec.uncertainty,
+                    review_status=rec.review_status,
+                    protected=True,
+                )
+        final.append(rec)
+    return final
+
+
 def merge_edl_documents(existing: EDLDocument, incoming: EDLDocument) -> EDLDocument:
     """Merge a newly generated EDL into an existing one, preserving reviewed decisions.
 
@@ -529,6 +574,17 @@ def merge_edl_documents(existing: EDLDocument, incoming: EDLDocument) -> EDLDocu
     for old in existing.recommendations:
         if old.id not in incoming_ids and old.review_status in reviewed_statuses:
             merged.append(old)
+
+    # Phase 5.4 merge safety: a previously accepted/modified
+    # potentially_removable/long_silence recommendation that is now covered by
+    # a protection-downgraded recommendation must not remain removal-eligible.
+    # This prevents a stale accepted decision (generated before protection was
+    # enabled) from bypassing newly applied protection through the edit plan.
+    protected_intervals = [
+        (r.start, r.end) for r in merged if r.protected
+    ]
+    if protected_intervals:
+        merged = _supersede_protected_removals(merged, protected_intervals)
 
     summary = generate_summary(merged)
 
@@ -692,6 +748,10 @@ def _eligible_removal_intervals(edl_doc: EDLDocument) -> list[tuple[float, float
         if rec.review_status not in REMOVAL_ELIGIBLE_REVIEW_STATUSES:
             continue
         if rec.classification not in REMOVAL_ELIGIBLE_CLASSIFICATIONS:
+            continue
+        if rec.protected:
+            # A protection-downgraded pause must never be removal-eligible,
+            # even if a human previously accepted it.
             continue
 
         start = float(rec.start)

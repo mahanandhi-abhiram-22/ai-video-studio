@@ -13,6 +13,8 @@ import logging
 from dataclasses import dataclass, asdict
 from typing import Any
 
+from protection_detection import assess_protection, _PROTECTION_MAX_CONFIDENCE
+
 logger = logging.getLogger(__name__)
 
 
@@ -32,6 +34,7 @@ class Recommendation:
     risk: str
     uncertainty: str
     review_status: str = "pending"
+    protected: bool = False
 
 
 VALID_CLASSIFICATIONS = frozenset({
@@ -207,7 +210,7 @@ def compute_recommendation_id(
     return "rec_" + hashlib.sha256(key.encode()).hexdigest()[:12]
 
 
-def classify_pause(
+def _classify_pause_core(
     silence_start: float,
     silence_end: float,
     silence_duration: float,
@@ -341,6 +344,65 @@ def classify_pause(
         )
 
 
+def classify_pause(
+    silence_start: float,
+    silence_end: float,
+    silence_duration: float,
+    segments: list[dict],
+    min_pause_duration: float = 1.5,
+    long_pause_threshold: float = 5.0,
+    sentence_tolerance: float = 0.5,
+    context_enrichment: bool = True,
+) -> tuple[str, float, str, str, str]:
+    """Classify a pause and (optionally) enrich it with speech context.
+
+    Delegates to :func:`_classify_pause_core` for the classification, then
+    augments ``reason``/``risk``/``uncertainty`` using surrounding speech
+    context (Phase 5.3). Enrichment never changes the ``classification`` or
+    ``confidence``, so recommendation IDs remain stable.
+
+    Returns (classification, confidence, reason, risk, uncertainty).
+    """
+    classification, confidence, reason, risk, uncertainty = _classify_pause_core(
+        silence_start,
+        silence_end,
+        silence_duration,
+        segments,
+        min_pause_duration,
+        long_pause_threshold,
+        sentence_tolerance,
+    )
+
+    if context_enrichment and segments:
+        try:
+            from context_analysis import enrich_pause_context
+
+            before_boundary, _ = get_sentence_boundary_info(
+                segments, silence_start, sentence_tolerance
+            )
+            _, after_boundary = get_sentence_boundary_info(
+                segments, silence_end, sentence_tolerance
+            )
+            enrichment = enrich_pause_context(
+                segments,
+                silence_start,
+                silence_end,
+                before_boundary,
+                after_boundary,
+                sentence_tolerance,
+            )
+            if enrichment["note"]:
+                reason = reason + enrichment["note"]
+            if enrichment["risk"]:
+                risk = enrichment["risk"]
+            if enrichment["uncertainty"]:
+                uncertainty = enrichment["uncertainty"]
+        except Exception as exc:  # pragma: no cover - defensive
+            logger.debug("Context enrichment skipped: %s", exc)
+
+    return classification, confidence, reason, risk, uncertainty
+
+
 def analyze_silence_intervals(
     transcript: dict | None,
     silence: dict | None,
@@ -348,6 +410,8 @@ def analyze_silence_intervals(
     long_pause_threshold: float = 5.0,
     sentence_tolerance: float = 0.5,
     job_id: str | None = None,
+    context_enrichment: bool = True,
+    protection_enabled: bool = True,
 ) -> list[Recommendation]:
     """Analyze silence intervals and produce recommendations.
 
@@ -389,12 +453,54 @@ def analyze_silence_intervals(
 
         classification, confidence, reason, risk, uncertainty = classify_pause(
             start, end, duration, segments,
-            min_pause_duration, long_pause_threshold, sentence_tolerance
+            min_pause_duration, long_pause_threshold, sentence_tolerance,
+            context_enrichment,
         )
 
         # Get transcript context
         context_before = get_transcript_context(segments, start, before=True)
         context_after = get_transcript_context(segments, end, before=False)
+
+        # Phase 5.4: meaningful speech and pause protection.
+        # Downgrade removal-eligible pauses that could harm meaning, delivery,
+        # structure, emphasis, or rhythm; annotate others without reclassifying.
+        is_protected = False
+        if protection_enabled and segments:
+            is_protected = False
+            before_boundary, after_boundary = get_sentence_boundary_info(
+                segments, start, sentence_tolerance
+            )
+            protection = assess_protection(
+                segments,
+                start,
+                end,
+                duration,
+                classification,
+                before_boundary,
+                after_boundary,
+                sentence_tolerance,
+            )
+            if protection["protected"]:
+                is_protected = True
+                if classification in ("potentially_removable", "long_silence"):
+                    classification = "review_worthy"
+                    confidence = min(
+                        confidence * protection["confidence_factor"],
+                        _PROTECTION_MAX_CONFIDENCE,
+                    )
+                    if protection["reasons"]:
+                        reason = reason + " [Protected: " + "; ".join(
+                            protection["reasons"]
+                        ) + "]"
+                    if protection["risk"]:
+                        risk = protection["risk"]
+                else:
+                    if protection["reasons"]:
+                        reason = reason + " [Protected: " + "; ".join(
+                            protection["reasons"]
+                        ) + "]"
+                    if protection["risk"] and not risk:
+                        risk = protection["risk"]
 
         rec_id = compute_recommendation_id(job_id, start, end, classification)
 
@@ -412,6 +518,7 @@ def analyze_silence_intervals(
             risk=risk,
             uncertainty=uncertainty,
             review_status="pending",
+            protected=is_protected,
         )
         recommendations.append(rec)
 
@@ -540,6 +647,8 @@ def analyze_editing_intelligence(
     min_pause = 1.5
     long_pause = 5.0
     sentence_tol = 0.5
+    context_enrichment = True
+    protection_enabled = True
 
     if settings:
         # Primary: editing_intelligence section
@@ -548,6 +657,12 @@ def analyze_editing_intelligence(
             min_pause = ei_settings.get("min_pause_duration", min_pause)
             long_pause = ei_settings.get("long_pause_threshold", long_pause)
             sentence_tol = ei_settings.get("sentence_boundary_tolerance", sentence_tol)
+            context_enrichment = (
+                ei_settings.get("context_enrichment", {}).get("enabled", True)
+            )
+            protection_enabled = (
+                ei_settings.get("protection", {}).get("enabled", True)
+            )
         else:
             # Fallback: edit_suggestions section
             es_settings = settings.get("edit_suggestions", {})
@@ -562,6 +677,8 @@ def analyze_editing_intelligence(
         long_pause_threshold=long_pause,
         sentence_tolerance=sentence_tol,
         job_id=job_id,
+        context_enrichment=context_enrichment,
+        protection_enabled=protection_enabled,
     )
 
     # Phase 5.1 / 5.2: add conservative filler-word and repetition
@@ -613,6 +730,7 @@ def analyze_editing_intelligence(
             "min_pause_duration": min_pause,
             "long_pause_threshold": long_pause,
             "sentence_boundary_tolerance": sentence_tol,
+            "protection_enabled": protection_enabled,
         },
         "has_transcript": transcript is not None and transcript.get("success", False),
         "has_silence": silence is not None and silence.get("success", False),

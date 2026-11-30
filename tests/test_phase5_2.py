@@ -433,5 +433,55 @@ class TestCoexistenceWithFiller(unittest.TestCase):
         self.assertNotIn(REPETITION_RECOMMENDATION_TYPE, types)
 
 
+class TestRequestedExamples(unittest.TestCase):
+    """The exact example sentences from the Phase 5.2 request."""
+
+    def _detect(self, text, words_):
+        transcript = make_transcript([seg(0.0, 5.0, text, words(*words_))])
+        return detect_repetition_recommendations(transcript, job_id="job1")
+
+    def test_repeated_pronoun_i_i(self):
+        recs = self._detect("I, I want to go.", [
+            ("I,", 0.0, 0.4), ("I", 0.5, 0.8), ("want", 0.8, 1.2),
+            ("to", 1.2, 1.4), ("go", 1.4, 1.7),
+        ])
+        self.assertEqual(len(recs), 1)
+        self.assertEqual(recs[0].classification, "potentially_removable")
+
+    def test_repeated_phrase_we_need(self):
+        recs = self._detect("We need, we need to fix this.", [
+            ("We", 0.0, 0.3), ("need,", 0.3, 0.7), ("we", 0.8, 1.1),
+            ("need", 1.1, 1.5), ("to", 1.5, 1.7), ("fix", 1.7, 2.0),
+            ("this", 2.0, 2.3),
+        ])
+        self.assertEqual(len(recs), 1)
+        self.assertEqual(recs[0].classification, "review_worthy")
+
+    def test_repeated_phrase_it_is(self):
+        recs = self._detect("It is, it is working.", [
+            ("It", 0.0, 0.3), ("is,", 0.3, 0.6), ("it", 0.7, 1.0),
+            ("is", 1.0, 1.3), ("working", 1.3, 1.8),
+        ])
+        self.assertEqual(len(recs), 1)
+        self.assertEqual(recs[0].classification, "review_worthy")
+
+    def test_repeated_word_is_is(self):
+        recs = self._detect("The project is is ready.", [
+            ("The", 0.0, 0.3), ("project", 0.3, 0.8), ("is", 0.8, 1.1),
+            ("is", 1.1, 1.4), ("ready", 1.4, 1.8),
+        ])
+        self.assertEqual(len(recs), 1)
+        self.assertEqual(recs[0].classification, "potentially_removable")
+
+    def test_repeated_phrase_to_the(self):
+        recs = self._detect("I went to the, to the office.", [
+            ("I", 0.0, 0.2), ("went", 0.2, 0.5), ("to", 0.5, 0.7),
+            ("the,", 0.7, 1.0), ("to", 1.0, 1.2), ("the", 1.2, 1.5),
+            ("office", 1.5, 2.0),
+        ])
+        self.assertEqual(len(recs), 1)
+        self.assertEqual(recs[0].classification, "review_worthy")
+
+
 if __name__ == "__main__":
     unittest.main()
