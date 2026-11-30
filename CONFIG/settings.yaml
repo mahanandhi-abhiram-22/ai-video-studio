@@ -40,6 +40,13 @@ edit_suggestions:
   min_pause_duration: 1.5
   max_suggestions_per_minute: 10
 
+editing_intelligence:
+  boundary_refinement:
+    enabled: true
+    snap_tolerance: 0.1
+    boundary_tolerance: 0.25
+    min_keep_duration: 1.0
+
 rendering:
   video_codec: "libx264"
   audio_codec: "aac"

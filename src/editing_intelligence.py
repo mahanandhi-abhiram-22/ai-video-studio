@@ -35,6 +35,10 @@ class Recommendation:
     uncertainty: str
     review_status: str = "pending"
     protected: bool = False
+    refined_start: float | None = None
+    refined_end: float | None = None
+    refinement_applied: bool = False
+    refinement_reason: str = ""
 
 
 VALID_CLASSIFICATIONS = frozenset({
@@ -713,6 +717,37 @@ def analyze_editing_intelligence(
     except Exception as exc:  # pragma: no cover - defensive
         logger.warning("Repetition detection failed and was skipped: %s", exc)
 
+    # Phase 5.5: additive boundary refinement. Original boundaries, IDs,
+    # protection status, and review decisions are preserved; refinement is
+    # stored in separate fields and only applied to pause/speech-gap
+    # recommendations (filler and repetition recommendations are intentionally
+    # not refined by this phase). Refinement never reclassifies or
+    # auto-accepts anything.
+    refinement_cfg = {
+        "enabled": False,
+        "snap_tolerance": 0.0,
+        "boundary_tolerance": 0.0,
+        "min_keep_duration": 0.0,
+    }
+    try:
+        from boundary_refinement import (
+            apply_boundary_refinement,
+            load_boundary_refinement_settings,
+        )
+
+        refinement_settings = load_boundary_refinement_settings(settings)
+        recommendations = apply_boundary_refinement(
+            recommendations, transcript, refinement_settings,
+        )
+        refinement_cfg = {
+            "enabled": refinement_settings.enabled,
+            "snap_tolerance": refinement_settings.snap_tolerance,
+            "boundary_tolerance": refinement_settings.boundary_tolerance,
+            "min_keep_duration": refinement_settings.min_keep_duration,
+        }
+    except Exception as exc:  # pragma: no cover - defensive
+        logger.warning("Boundary refinement skipped: %s", exc)
+
     # Build summary
     by_classification: dict[str, int] = {}
     for rec in recommendations:
@@ -731,6 +766,7 @@ def analyze_editing_intelligence(
             "long_pause_threshold": long_pause,
             "sentence_boundary_tolerance": sentence_tol,
             "protection_enabled": protection_enabled,
+            "boundary_refinement": refinement_cfg,
         },
         "has_transcript": transcript is not None and transcript.get("success", False),
         "has_silence": silence is not None and silence.get("success", False),

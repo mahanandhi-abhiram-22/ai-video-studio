@@ -13,7 +13,7 @@ import math
 import os
 import tempfile
 import uuid
-from dataclasses import asdict, dataclass, fields
+from dataclasses import asdict, dataclass, fields, field
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -59,6 +59,10 @@ class EDLRecommendation:
     uncertainty: str
     review_status: str = "pending"
     protected: bool = False
+    refined_start: float | None = None
+    refined_end: float | None = None
+    refinement_applied: bool = False
+    refinement_reason: str = ""
 
 
 @dataclass
@@ -189,6 +193,28 @@ def validate_edl_recommendation(rec: dict) -> tuple[bool, str | None]:
     if not (0.0 <= confidence <= 1.0):
         return False, f"Recommendation confidence must be 0.0-1.0, got {confidence}"
 
+    # Optional additive boundary-refinement fields (Phase 5.5). They are not
+    # required, so existing EDL documents load without migration. When
+    # present they must be well-formed and consistent.
+    if ("refined_start" in rec) != ("refined_end" in rec):
+        return False, "Recommendation refined_start and refined_end must both be present"
+    if "refinement_applied" in rec and not isinstance(rec["refinement_applied"], bool):
+        return False, "Recommendation field 'refinement_applied' must be a boolean"
+    if "refinement_reason" in rec and not isinstance(rec["refinement_reason"], str):
+        return False, "Recommendation field 'refinement_reason' must be a string"
+
+    if rec.get("refined_start") is not None and rec.get("refined_end") is not None:
+        refined_start = float(rec["refined_start"])
+        refined_end = float(rec["refined_end"])
+        if not (math.isfinite(refined_start) and math.isfinite(refined_end)):
+            return False, "Refined boundaries must be finite"
+        if refined_start < 0:
+            return False, f"Refined start must be non-negative, got {refined_start}"
+        if refined_end < 0:
+            return False, f"Refined end must be non-negative, got {refined_end}"
+        if refined_start > refined_end:
+            return False, f"Refined end ({refined_end}) must be >= refined start ({refined_start})"
+
     return True, None
 
 
@@ -294,6 +320,10 @@ def convert_recommendation(rec: Any) -> EDLRecommendation:
         uncertainty=rec_dict["uncertainty"],
         review_status=rec_dict.get("review_status", "pending"),
         protected=bool(rec_dict.get("protected", False)),
+        refined_start=rec_dict.get("refined_start"),
+        refined_end=rec_dict.get("refined_end"),
+        refinement_applied=bool(rec_dict.get("refinement_applied", False)),
+        refinement_reason=rec_dict.get("refinement_reason", ""),
     )
 
 
@@ -648,6 +678,15 @@ def update_edl_recommendation(job_dir, recommendation_id, updates):
     if target is None:
         raise ValueError("Recommendation not found: " + recommendation_id)
 
+    if "start" in updates or "end" in updates:
+        # Manually edited boundaries override automated refinement: refined
+        # bounds are cleared so the plan uses the human-edited boundaries and
+        # automated refinement never overwrites them.
+        target.refinement_applied = False
+        target.refined_start = None
+        target.refined_end = None
+        target.refinement_reason = ""
+
     if "classification" in updates:
         target.classification = updates["classification"]
     if "start" in updates:
@@ -722,6 +761,8 @@ class EditPlan:
     kept_duration: float
     removal_count: int
     review_complete: bool
+    min_keep_duration: float = 0.0
+    keep_violations: list = field(default_factory=list)
 
 
 def _make_segment(start: float, end: float) -> EditSegment:
@@ -737,6 +778,11 @@ def _eligible_removal_intervals(edl_doc: EDLDocument) -> list[tuple[float, float
 
     Only recommendations whose review_status is accepted/modified AND whose
     classification is potentially_removable/long_silence are considered.
+    Protected, rejected, pending, and otherwise ineligible recommendations are
+    excluded. When a recommendation has valid refined boundaries
+    (``refinement_applied`` with well-formed ``refined_start``/``refined_end``)
+    those are used; otherwise the original boundaries are used. Original
+    boundaries remain on the recommendation for auditing and review.
     Invalid, non-finite, zero-length, or negative-length intervals are
     dropped. Boundaries are clamped to [0, source_duration]. The original
     EDL recommendations are never mutated.
@@ -756,6 +802,22 @@ def _eligible_removal_intervals(edl_doc: EDLDocument) -> list[tuple[float, float
 
         start = float(rec.start)
         end = float(rec.end)
+
+        # Phase 5.5: use refined boundaries when refinement was applied and
+        # the refined bounds are valid. Original boundaries remain available
+        # on the recommendation for auditing and review.
+        if rec.refinement_applied:
+            refined_start = rec.refined_start
+            refined_end = rec.refined_end
+            if (
+                refined_start is not None
+                and refined_end is not None
+                and math.isfinite(refined_start)
+                and math.isfinite(refined_end)
+                and 0.0 <= refined_start <= refined_end
+            ):
+                start, end = refined_start, refined_end
+
         if not (math.isfinite(start) and math.isfinite(end)):
             continue
 
@@ -817,7 +879,7 @@ def _complement_segments(
     return keeps
 
 
-def build_edit_plan(edl_doc: EDLDocument) -> EditPlan:
+def build_edit_plan(edl_doc: EDLDocument, min_keep_duration: float = 0.0) -> EditPlan:
     """Compile a deterministic, read-only edit plan from an EDL document.
 
     The plan lists removal segments (from accepted/modified recommendations
@@ -825,9 +887,17 @@ def build_edit_plan(edl_doc: EDLDocument) -> EditPlan:
     keep segments, duration totals, and whether review is complete (no
     pending recommendations remain).
 
+    Phase 5.5: removal segments use refined boundaries when refinement was
+    applied, is valid, and applicable; original boundaries are used
+    otherwise. The minimum keep-segment duration is evaluated globally
+    against the complete set of merged removal intervals: any keep segment
+    shorter than ``min_keep_duration`` is reported in ``keep_violations``
+    without silently altering the plan or discarding human decisions.
+
     This function performs no I/O and does not mutate ``edl_doc``.
     """
     source_duration = float(edl_doc.source_duration)
+    min_keep_duration = max(0.0, float(min_keep_duration))
 
     raw_intervals = _eligible_removal_intervals(edl_doc)
     merged = _merge_intervals(raw_intervals)
@@ -835,6 +905,22 @@ def build_edit_plan(edl_doc: EDLDocument) -> EditPlan:
     removals = [_make_segment(start, end) for start, end in merged]
     keep_intervals = _complement_segments(merged, source_duration)
     keeps = [_make_segment(start, end) for start, end in keep_intervals]
+
+    # Minimum keep-segment evaluation (global, against the complete removal
+    # set). Tiny keep segments are reported but never silently removed or
+    # merged, so human decisions are preserved and no arbitrary removal
+    # behavior is introduced.
+    keep_violations: list = []
+    if min_keep_duration > 0:
+        for seg in keeps:
+            if seg.duration < min_keep_duration:
+                keep_violations.append(
+                    {
+                        "start": seg.start,
+                        "end": seg.end,
+                        "duration": seg.duration,
+                    }
+                )
 
     removed_duration = round(sum(seg.duration for seg in removals), _PLAN_PRECISION)
     kept_duration = round(sum(seg.duration for seg in keeps), _PLAN_PRECISION)
@@ -853,4 +939,6 @@ def build_edit_plan(edl_doc: EDLDocument) -> EditPlan:
         kept_duration=kept_duration,
         removal_count=len(removals),
         review_complete=review_complete,
+        min_keep_duration=min_keep_duration,
+        keep_violations=keep_violations,
     )
