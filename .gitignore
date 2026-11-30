@@ -20,3 +20,5 @@ x.db
 
 .DS_Store
 Thumbs.db
+
+CONFIG/jobs.db
